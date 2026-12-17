@@ -1,8 +1,8 @@
-# Strata Nano SM75
+# Strata-Mistral-Nano-SM75
 
 Run **Mistral 5 Nano Preview** on NVIDIA Turing GPUs with the original MXFP4 checkpoint. This community fork of [Strata](https://github.com/Niko1221/Strata/tree/4f07a6b1821ddb9f367ed113d68341d7761b1ceb) adds a dedicated Linux engine for text and image input. It uses PCIe peer copies between GPUs and computes cold experts on an AVX2 CPU.
 
-[Linux x86-64 release](https://github.com/finty1k0/Strata-Nano-SM75/releases/tag/v0.1.0-sm75) · [Build from source](docs/NEMOCHONK.md) · [Original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Upstream README](https://github.com/Niko1221/Strata/blob/4f07a6b1821ddb9f367ed113d68341d7761b1ceb/README.md)
+[Linux x86-64 release](https://github.com/finty1k0/Strata-Mistral-Nano-SM75/releases/tag/v0.1.0-sm75) · [Build from source](docs/NEMOCHONK.md) · [Original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Upstream README](https://github.com/Niko1221/Strata/blob/4f07a6b1821ddb9f367ed113d68341d7761b1ceb/README.md)
 
 ## Measurements
 
