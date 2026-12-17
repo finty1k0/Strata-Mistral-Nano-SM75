@@ -1031,6 +1031,14 @@ strata_cpu_tests()
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
 
+option(STRATA_BUILD_NEMOCHONK "Experimental Mistral 5 Nano Preview CUDA text engine" OFF)
+if(STRATA_BUILD_NEMOCHONK)
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906 OR NOT STRATA_CPU_X86)
+    message(FATAL_ERROR "strata-nemochonk requires NVIDIA CUDA and an x86 AVX2 host")
+  endif()
+  add_subdirectory(src/nemochonk)
+endif()
+
 # expert-parallel dispatch, one copy per destination card (STRATA_UNIEP_MULTICAST, opt-in): its tests and kernels
 strata_comm()
 
