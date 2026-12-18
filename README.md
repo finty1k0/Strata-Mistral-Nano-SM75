@@ -4,6 +4,16 @@ Run **Mistral 5 Nano Preview** on NVIDIA Turing GPUs with the original MXFP4 che
 
 [Linux x86-64 Tensor Core release](https://github.com/finty1k0/Strata-Mistral-Nano-SM75/releases/tag/v0.2.0-sm75) · [Build from source](docs/NEMOCHONK.md) · [Original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Upstream README](https://github.com/Niko1221/Strata/blob/4f07a6b1821ddb9f367ed113d68341d7761b1ceb/README.md)
 
+## New in the source branch
+
+Build the [current source](docs/NEMOCHONK.md) and use the matching Python frontend for these three changes. The v0.2.0 Linux archive predates them.
+
+- **Text prefix cache.** An exact repeat reused 36,828 of 36,829 tokens. Time to first nonempty delta fell from 22.52 s to 0.16 s. Editing the final instruction reused 32,768 tokens and took 3.48 s. Image requests bypass the cache.
+- **Wide prefill beyond 32K.** The same 36,829-token input reached 1,627 tokens/s with caching disabled. The engine tiles attention sorting and protects KV rows from temporary expert storage. This removes the fast-path cutoff, not the configured context limit.
+- **OpenAI-style tool calls.** The frontend accepts developer instructions, tool results, named and required function choices, and streaming tool calls. The client executes tools. A 4,005-token follow-up reused 3,991 tokens and returned the same answer in 0.66 s versus 3.06 s cold.
+
+See the [prefix test](engine/bench/nemochonk/check_prefix.py) and [tool round trip](engine/bench/nemochonk/check_tools.py). For cold benchmarks, pass `"prefix_cache": false` in the request.
+
 ## Tensor Core update · source branch
 
 **1,782 prompt tokens/s and 49.92 decode tokens/s** on one 10,240-token retrieval request with 1,679 generated tokens. A separate Chinese retrieval run reached 1,761.34 prompt tokens/s. The median across six short decode runs was **56.32 tokens/s**. Three 384-token runs measured 48.77, 49.69 and 51.69 tokens/s.
@@ -32,7 +42,7 @@ python engine/bench/nemochonk/bench_decode.py
 
 ## Earlier v0.1.0 measurements
 
-Tested on four Tesla T10 16 GiB cards, PCIe 3.0 x8 per GPU behind a switch with an x4 host uplink, no NVLink. The host used one Xeon E5-2666 v4, 128 GB RAM and ten inference threads. Software was Debian 13, NVIDIA driver 595.91.07 and CUDA 13.0. Other SM75 GPUs including GeForce RTX 20 cards have not been benchmarked here.
+Tested on four Tesla T10 16 GiB cards, PCIe 3.0 x8 per GPU behind a switch with an x4 host uplink, no NVLink. The host used one Xeon E5-2666 v4, 128 GB DDR3 RAM and ten inference threads. Software was Debian 13, NVIDIA driver 595.91.07 and CUDA 13.0. Other SM75 GPUs including GeForce RTX 20 cards have not been benchmarked here.
 
 ### Text baseline
 

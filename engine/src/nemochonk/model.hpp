@@ -5,6 +5,7 @@
 #include "vision.hpp"
 #include "strata/mgpu/transport.hpp"
 #include <memory>
+#include <map>
 #include <csignal>
 #include <vector>
 
@@ -69,6 +70,11 @@ class Model {
 public:
     explicit Model(const Options& options);
     void reset(const std::vector<Image>& images={});
+    int begin_prompt(const std::vector<int>& tokens, const std::vector<Image>& images,
+                     bool enabled, const std::string& key);
+    void checkpoint();
+    void complete(const std::vector<int>& generated);
+    void clear_prefix();
     int prefill(const int* tokens,int count,const volatile std::sig_atomic_t& cancel);
     // No unembedding for intermediate prompt tokens.
     const std::vector<float>& process(const int* tokens, int n, bool need_logits, int* greedy_id=nullptr);
@@ -95,6 +101,15 @@ private:
     Rows split_head;
     bool timing=false;
     int dirty_end=0;
+    // KV rows stay on device. Only recurrent state and convolution history
+    // need copies to roll back to an earlier shared prefix.
+    using State = std::array<std::vector<float>,4>;
+    std::map<int,State> snapshots;
+    std::vector<int> prefix;
+    std::string prefix_key;
+    bool caching=false;
+    void transfer_state(int device, State& snapshot, bool save);
+    void trim_prefix();
     void mark_kv_write(int end) {
         if(opt.wide && end>WarmLimit && end>dirty_end) dirty_end=end;
     }

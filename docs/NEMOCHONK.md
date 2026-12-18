@@ -56,6 +56,25 @@ top_p, min_p, seed and max_tokens. The frontend separates the model's reasoning
 into `reasoning_content`. It also exposes `GET /v1/models`. Use SSH port forwarding
 for a different client machine. No API key or TLS layer is built in.
 
+## OpenAI function calling
+
+Use the current Python frontend with the Tensor Core binary. The original
+v0.2.0 archive predates this frontend change. Set the client model to
+`mistral-5-nano` and use the Chat Completions endpoint.
+
+The frontend merges developer and system instructions and encodes tools
+using the native Tekken v15 markers. It accepts `auto`, `none`, `required`
+and named function choices. Return the assistant message including its
+`tool_calls` and any `reasoning_content`, followed by one tool message per
+call with the matching `tool_call_id`. A tool result without a corresponding
+call is rejected. The client is responsible for validating permissions,
+executing tools and submitting their results.
+
+Streaming responses emit each complete JSON argument object in an indexed
+tool delta after generation ends. A length-limited response does not expose
+an incomplete tool call. Run `python engine/bench/nemochonk/check_tools.py`
+against the local server for a mock weather-tool round trip.
+
 ## Images
 
 With `--vision-device 1`, GPU 1 holds the Pixtral tower. The flag accepts an
@@ -189,13 +208,13 @@ and drains the outstanding chunks before the next request resets its state.
 
 The example launcher enables this with `NANO_PIPELINE_PREFILL=1`. Set it to
 zero before startup to compare the original sequential path on the same
-prompt and the same frozen expert profile. This does not cache prompts.
+prompt and the same frozen expert profile. Use `prefix_cache: false` in the JSON request for a cold measurement.
 
 ### Turing Tensor Core paths
 
 The optimized example above enables `--wide-prefill` and `NANO_TENSOR_DECODE=1`.
 The former implies pipeline, elastic experts and row splitting. On four
-peer-connected GPUs, fresh prompts of 512 through 32,768 tokens run in
+peer-connected GPUs, uncached suffixes of at least 512 tokens run in
 blocks of 128 (below 4,096 tokens) or 256. Short tails, the final logits
 and prompts outside that range use the small kernels. Dense products in
 wide blocks convert BF16 weights and FP32 inputs to FP16 with FP32
@@ -212,15 +231,38 @@ projections. Expert and stage-boundary transfers still use PCIe. Decode
 uses the original distributed BF16 shards. Reserving replicas leaves
 fewer expert slots and can shift individual experts between CPU and GPU.
 
-The wide path can use the part of the KV allocation above position 32,768
-as temporary expert storage. RAM retains the backing copy. A longer request
-can overwrite these slots with KV rows. Each bank restores just the slots
-intersecting the maximum submitted KV prefix before the next eligible
-prefill. This can cost extra time after very long requests. The high-water
-mark is recorded before submission to cover cancellation. Pixtral projection weights
-remain in RAM between images and stream to the vision GPU on demand.
-Omit `--wide-prefill` for eight-token blocks and a
-resident vision tower. Set `NANO_PREFILL_TRACE=1` for sampled stage timings.
+At positions above 32,768, only attention sorting is tiled to fit the
+allocated workspace. The wide matrix batches remain active up to the
+configured context. KV rows above 32,768 can also hold temporary expert
+copies. Before submission, every overlapping slot, including a partial slot,
+is removed from the expert map and served from RAM. After a shorter request
+only slots beyond its protected KV range can be repopulated. Pixtral
+projections stream from RAM in wide mode.
+
+### Text prefix cache
+
+The engine keeps one token history in process memory. It reuses exact
+token prefixes, including model settings, tools and assistant history.
+Unchanged KV rows remain on their owning cards. Up to 16 checkpoints of
+the FP32 GDP recurrent and convolution state are retained in host RAM
+(about 483 MiB after trimming). Each hit restores the last complete cut
+before the first difference. At least one token is processed to get logits.
+A changed template or an early edit may reduce hits. The cache does not
+store or replay a sampled answer.
+
+Use a distinct `prompt_cache_key` per conversation, or set `user` as a
+fallback namespace. Requests without either share the default namespace.
+Changing the key, including images, disabling caching, or restarting
+invalidates the previous history. For shared deployments isolate untrusted
+clients and disable reuse with `"prefix_cache": false` when appropriate.
+The cache key is not authentication. On cancellation only completed states
+survive. A request error invalidates the cache.
+
+Read `usage.prompt_tokens_details.cached_tokens` in the chat response.
+For SSE request `"stream_options": {"include_usage": true}`. The native
+done event includes `cached_tokens`. The total prompt count still includes
+the reused tokens. Run `python engine/bench/nemochonk/check_prefix.py`
+against a local service to test cold, repeated, edited and extended inputs.
 
 Decode uses separate INT8 MMA instructions for the two matrices of each
 GPU-routed expert. An 8 by 8 tile pairs eight K32 groups. The diagonal
@@ -238,8 +280,8 @@ matrix-vector products, FP32 recurrent state and residuals, and BF16 K, V and
 index keys. The expert matrices keep the checkpoint's E2M1 codes and E8M0
 scales. Activations use Q8_0, with AVX2 on CPU and IMMA or DP4A on GPU. These choices
 change rounding and can change token selection compared with the official MXFP8
-path. This engine does not implement tools, MTP, concurrent sessions or
-prefix reuse. Every request starts from a fresh recurrent state.
+path. This engine does not implement server-side tool execution, MTP, concurrent sessions or
+persistent disk caching.
 
 For token-level debugging the native process reads newline-delimited JSON
 from stdin. Send `{"ids":[1,3,21424,4],"max_tokens":32,"chunk":8,"top":5}`.

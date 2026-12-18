@@ -32,10 +32,14 @@ struct Request {
     std::vector<Image> images;
     int max_tokens=0,seed=0,top=0,chunk=MaxChunk;
     double temperature=0, top_p=1, min_p=0;
+    bool cache=true;
+    std::string cache_key;
     explicit Request(const std::string& line, int context) {
         std::string error;
         json::Value v;
         if(!json::Parser(line).parse(v,error)) throw std::runtime_error("bad request: "+error);
+        cache=v.bool_or("prefix_cache",true);
+        cache_key=v.str_or("prompt_cache_key","");
         auto* tokens=v.get("ids");
         require(tokens && tokens->type==json::Value::Array && !tokens->a.empty(),"missing input ids");
         require(tokens->a.size()<size_t(context),"prompt exceeds context");
@@ -107,10 +111,14 @@ void generate(Model& model,const Request& req) {
     std::mt19937 rng(req.seed);
     auto initial=model.counts();
     auto start=Clock::now(),first=start;
-    model.reset(req.images);
+    const int reused=model.begin_prompt(req.ids,req.images,req.cache && req.chunk==MaxChunk,req.cache_key);
+    std::vector<int> generated;
+    std::fprintf(stderr,"[nano] prompt=%zu cached=%d remaining=%zu\n",req.ids.size(),reused,req.ids.size()-reused);
     auto encoded=Clock::now();
     int token=req.ids.back(), made=0;
-    size_t cursor=req.chunk==MaxChunk ? model.prefill(req.ids.data(),int(req.ids.size()),cancelled) : 0;
+    size_t cursor=reused;
+    if(req.chunk==MaxChunk)
+        cursor+=model.prefill(req.ids.data()+cursor,int(req.ids.size()-cursor),cancelled);
     int batch=req.chunk;
     while(cursor<req.ids.size() && !cancelled) {
         while(cursor+batch>req.ids.size()) batch/=2;
@@ -118,6 +126,7 @@ void generate(Model& model,const Request& req) {
         model.process(req.ids.data()+cursor,batch,false);
         cursor+=batch;
     }
+    if(!cancelled) model.checkpoint();
     for(;made<req.max_tokens && !cancelled;) {
         int next=0;
         int* fast=req.temperature==0 && !req.top ? &next : nullptr;
@@ -126,6 +135,7 @@ void generate(Model& model,const Request& req) {
         if(!made) first=Clock::now();
         token=fast ? next : sample(logits,req,rng);
         ++made;
+        generated.push_back(token);
         std::cout<<"{\"token\":"<<token;
         if(req.top) {
             std::vector<int> order(Vocab);
@@ -143,10 +153,12 @@ void generate(Model& model,const Request& req) {
         if(token==2) break;
     }
     auto end=Clock::now();
+    model.complete(generated);
     auto count=model.counts();
     model.save_profile();
     std::cout<<"{\"done\":true,\"finish_reason\":\""<<(cancelled?"cancelled":token==2?"stop":"length")
              <<"\",\"prompt_tokens\":"<<req.ids.size()<<",\"completion_tokens\":"<<made
+             <<",\"cached_tokens\":"<<reused
              <<",\"images\":"<<req.images.size()
              <<",\"vision_s\":"<<std::chrono::duration<double>(encoded-start).count()
              <<",\"prefill_s\":"<<std::chrono::duration<double>(first-start).count()
@@ -197,6 +209,7 @@ int run(int argc,char** argv) {
             Request request(line,model.capacity());
             generate(model,request);
         } catch(const std::exception& e) {
+            model.clear_prefix();
             std::cout<<"{\"error\":"<<json::quote(e.what())<<"}"<<std::endl;
         }
     }

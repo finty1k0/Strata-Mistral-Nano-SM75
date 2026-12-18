@@ -14,21 +14,24 @@ namespace strata::nano {
 // actual GPU-to-GPU transfer and consumption stay asynchronous in Transport.
 int Model::prefill(const int* tokens,int count,const volatile std::sig_atomic_t& cancel) {
     if(!opt.pipeline || opt.devices!=4 || count<MaxChunk*8) return 0;
-    const bool large=opt.wide && pos==0 && count>=512 && count<=WarmLimit;
+    const bool large=opt.wide && count>=512;
     const int stride=large ? (count<4096 ? 128 : Large) : MaxChunk;
     const int tail=(count-1)%stride;
     // Leave a single token for the output head whenever possible.
     const int chunks=(count-1)/stride+(large && tail>MaxChunk);
     const bool profile=large && std::getenv("NANO_PREFILL_TRACE");
     require(pos+count<=opt.context,"prefill exceeds context");
-    if(large && dirty_end>WarmLimit) {
-        const size_t bytes=size_t(dirty_end-WarmLimit)*(2*MQDim+IndexDim)*sizeof(BF);
-        const int slots=int((bytes+ExpertBytes-1)/ExpertBytes);
+    if(large && (dirty_end>WarmLimit || pos+count>WarmLimit)) {
+        auto overlap=[](int end) {
+            const size_t bytes=size_t(std::max(0,end-WarmLimit))*(2*MQDim+IndexDim)*sizeof(BF);
+            return int((bytes+ExpertBytes-1)/ExpertBytes);
+        };
+        const int slots=overlap(dirty_end), reserved=overlap(pos+count);
         int restored=0;
         for(auto& s:stages) {
             NANO_CU(cudaSetDevice(s->team->expert_device()));
             NANO_CU(cudaDeviceSynchronize());
-            for(auto& l:s->layers) if(l.bank) restored+=l.bank->restore(slots);
+            for(auto& l:s->layers) if(l.bank) restored+=l.bank->restore(slots,reserved);
             NANO_CU(cudaDeviceSynchronize());
         }
         std::fprintf(stderr,"[nano] KV high water=%d restored=%d expert slots\n",dirty_end,restored);
@@ -37,13 +40,25 @@ int Model::prefill(const int* tokens,int count,const volatile std::sig_atomic_t&
     // Mark before submission so a cancellation or a failed stage is safe.
     mark_kv_write(pos+count);
     for(int i=0;i<count;++i) require(tokens[i]>=0 && tokens[i]<Vocab,"invalid token");
+    const int workers=std::min(omp_get_num_procs(),opt.threads+4);
+    if(workers<5) return 0;
+    // Preallocate cuts before the parallel region. Each worker fills only
+    // its own vector after the last update for this position.
+    std::vector<State*> cuts(chunks,nullptr);
+    if(caching) {
+        int interval=count<4096 ? 512 : 4096;
+        while(interval<count/12) interval*=2;
+        for(int j=0;j<chunks;++j) {
+            int end=(j+1)*stride;
+            if(end%interval==0 && end<count-1)
+                cuts[j]=&snapshots[pos+end];
+        }
+    }
     std::mutex mutex;
     std::condition_variable changed;
     int pending[3]={}, made=0;
     bool done[3]={};
     std::exception_ptr error;
-    const int workers=std::min(omp_get_num_procs(),opt.threads+4);
-    if(workers<5) return 0;
     // Threads 0..3 enqueue one ordered GPU stage each. The others execute
     // independent cold-expert tasks at the OpenMP team's implicit barrier.
     #pragma omp parallel num_threads(workers) proc_bind(close)
@@ -76,6 +91,7 @@ int Model::prefill(const int* tokens,int count,const volatile std::sig_atomic_t&
                         stage.forward(l,pool,pos+offset,width,true);
                         if(stage.tracing) stage.mark(l.block,6);
                     }
+                    if(cuts[j]) transfer_state(d,*cuts[j],true);
                     if(stage.tracing) {
                         NANO_CU(cudaStreamSynchronize(stage.stream));
                         float ms[7]={};
@@ -92,7 +108,7 @@ int Model::prefill(const int* tokens,int count,const volatile std::sig_atomic_t&
                             else for(int i=2;i<6;++i) measure(i,i,i+1);
                         }
                         std::fprintf(stderr,"[nano] prefill stage=%d pos=%d n=%d ms route=%.2f gdp=%.2f ffn=%.2f plan=%.2f experts=%.2f merge=%.2f dsa=%.2f\n",
-                                     d,offset,width,ms[0],ms[1],ms[2],ms[3],ms[4],ms[5],ms[6]);
+                                     d,pos+offset,width,ms[0],ms[1],ms[2],ms[3],ms[4],ms[5],ms[6]);
                     }
                     NANO_CU(cudaGetLastError());
                     if(d<3) {
@@ -129,6 +145,8 @@ int Model::prefill(const int* tokens,int count,const volatile std::sig_atomic_t&
     epoch+=made;
     const int processed=std::min(count-1,made*stride);
     pos+=processed;
+    snapshots.erase(snapshots.upper_bound(pos),snapshots.end());
+    trim_prefix();
     return processed;
 }
 } // namespace strata::nano

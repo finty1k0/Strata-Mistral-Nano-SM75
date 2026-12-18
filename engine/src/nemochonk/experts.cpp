@@ -92,20 +92,24 @@ void ExpertBank::extend(Byte* storage,int count,int offset) {
     first_slot=offset;
     overlay=storage+size_t(offset)*ExpertBytes;
     extra=std::min(Experts-resident,count);
-    extended=placement;
-    for(int& slot:extended) if(slot<0 && -slot<=extra) slot=resident-slot-1;
     restore(first_slot+extra);
 }
 
 // Populate the temporary cache from the original CPU-resident copy. Restore
 // adjacent K indices from the half-block layout without requantizing.
-int ExpertBank::restore(int dirty_slots) {
+int ExpertBank::restore(int dirty_slots, int protected_slots) {
+    // KV rows below the next prompt end belong exclusively to attention.
+    // Leave those experts on the CPU, even when their bytes are still valid.
+    const int skip=std::clamp(protected_slots-first_slot,0,extra);
+    extended=placement;
+    for(int& slot:extended)
+        if(slot<0 && -slot>skip && -slot<=extra) slot=resident-slot-1;
     // Every MQA layer writes a contiguous prefix. Intersect its high-water
     // mark with this bank's range, including a partially overwritten slot.
     int touched=std::clamp(dirty_slots-first_slot,0,extra);
-    if(!touched) return 0;
+    if(touched<=skip) return 0;
     std::vector<Byte> buf(ExpertBytes);
-    for(int slot=0;slot<touched;++slot) {
+    for(int slot=skip;slot<touched;++slot) {
         for(int m=0;m<2;++m) {
             const auto* src=host_matrix(slot,m);
             auto* dst=buf.data()+m*MatrixBytes;
@@ -118,7 +122,7 @@ int ExpertBank::restore(int dirty_slots) {
         }
         NANO_CU(cudaMemcpy(overlay+slot*ExpertBytes,buf.data(),ExpertBytes,cudaMemcpyHostToDevice));
     }
-    return touched;
+    return touched-skip;
 }
 
 HostPool::HostPool(int nthreads) : threads(nthreads) {

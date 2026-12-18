@@ -12,12 +12,14 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
 
+from mistral_common.protocol.instruct.messages import AssistantMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
@@ -66,10 +68,71 @@ def decode_image(source):
 def multimodal_messages(messages, allow_images):
     result = []
     image_count = pixels = 0
-    for m in messages:
-        if not isinstance(m, dict) or m.get("role") not in ("user", "system", "assistant"):
-            raise ValueError("Use user, assistant or system messages")
-        role, content = m["role"], m.get("content")
+    systems = []
+    pending = {}
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            raise ValueError(f"messages[{i}] must be an object")
+        role, content = m.get("role"), m.get("content")
+        if role == "developer":
+            role = "system"
+        if role not in ("user", "system", "assistant", "tool", "function"):
+            raise ValueError(f"Unsupported messages[{i}].role")
+        if isinstance(content, list) and role != "user":
+            if any(not isinstance(x, dict) or x.get("type") not in ("text", "input_text", "output_text")
+                   or not isinstance(x.get("text"), str) for x in content):
+                raise ValueError(f"Expected text in messages[{i}]")
+            content = "".join(x["text"] for x in content)
+        if role == "system":
+            if not isinstance(content, str):
+                raise ValueError("Expected text instructions")
+            systems.append(content)
+            continue
+        if role in ("tool", "function"):
+            key = m.get("tool_call_id")
+            if role == "function":
+                key = next((k for k, name in pending.items() if name == m.get("name")), None)
+            if not isinstance(key, str) or key not in pending:
+                raise ValueError(f"messages[{i}] must match a preceding assistant tool_call_id")
+            if not isinstance(content, str):
+                content = dumps(content)
+            pending.pop(key)
+            result.append({"role": "tool", "tool_call_id": key, "content": content})
+            continue
+        if pending:
+            raise ValueError("Missing tool result before next message")
+        if role == "assistant":
+            calls = m.get("tool_calls") or []
+            if m.get("function_call") and not calls:
+                calls = [{"id": uuid.uuid4().hex[:9], "function": m["function_call"]}]
+            if not isinstance(calls, list) or (content is not None and not isinstance(content, str)):
+                raise ValueError("Invalid assistant history")
+            entry = {"role": role, "content": content}
+            if calls:
+                entry["tool_calls"] = []
+            for call in calls:
+                fn = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+                    raise ValueError("Invalid function call")
+                key = call.get("id")
+                if not isinstance(key, str) or not key or key in pending:
+                    raise ValueError("Missing or duplicate tool call ID")
+                pending[key] = fn["name"]
+                args = fn.get("arguments", "{}")
+                if isinstance(args, str):
+                    args = json.loads(args or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("Function arguments must be a JSON object")
+                entry["tool_calls"].append({"id": key, "type": "function",
+                    "function": {"name": fn["name"], "arguments": dumps(args)}})
+            thought = m.get("reasoning_content") or m.get("reasoning")
+            if isinstance(thought, str):
+                entry["reasoning_content"] = thought
+            try:
+                result.append(AssistantMessage.from_openai(entry))
+            except Exception as exc:
+                raise ValueError(f"Invalid assistant message at index {i}") from exc
+            continue
         if isinstance(content, str):
             result.append({"role": role, "content": content})
             continue
@@ -79,7 +142,7 @@ def multimodal_messages(messages, allow_images):
         for part in content:
             if not isinstance(part, dict):
                 raise ValueError("Invalid content part")
-            if part.get("type") == "text" and isinstance(part.get("text"), str):
+            if part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str):
                 parts.append(TextChunk(text=part["text"]))
             elif part.get("type") == "image_url":
                 if not allow_images or role != "user":
@@ -96,7 +159,84 @@ def multimodal_messages(messages, allow_images):
                 raise ValueError("Expected a text or image_url content part")
         result.append({"role": role, "content": parts if role == "user" else
                        "".join(part.text for part in parts)})
+    if pending:
+        raise ValueError("Missing tool result at end of history")
+    if systems:
+        result.insert(0, {"role": "system", "content": "\n\n".join(systems)})
     return result
+
+
+def tool_spec(body):
+    tools = body.get("tools") or []
+    if not isinstance(tools, list):
+        raise ValueError("tools must be an array")
+    functions = {}
+    for item in tools:
+        fn = item.get("function") if isinstance(item, dict) and item.get("type") == "function" else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not re.fullmatch(
+                r"[A-Za-z0-9_.:-]{1,256}", fn["name"]):
+            raise ValueError("Expected a named function tool")
+        name = fn["name"]
+        if name in functions:
+            raise ValueError("Duplicate function name")
+        functions[name] = {"type": "function", "function": {
+            "name": name, "description": fn.get("description") or "",
+            "parameters": fn.get("parameters") or {"type": "object", "properties": {}}}}
+    choice = body.get("tool_choice")
+    if choice is None:
+        choice = "auto"
+    if choice == "none":
+        return [], False
+    if isinstance(choice, dict):
+        fn = choice.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if choice.get("type") != "function" or not isinstance(name, str) or name not in functions:
+            raise ValueError("tool_choice must name an available function")
+        return [functions[name]], True
+    if choice not in ("required", "auto") or (choice == "required" and not functions):
+        raise ValueError("Invalid tool_choice or missing tools")
+    return list(functions.values()), choice == "required"
+
+
+class Calls:
+    """Tekken v15 emits [TOOL_CALLS]name[ARGS]{...} once per call."""
+    def __init__(self, names, required, parallel):
+        self.names, self.parallel = names, parallel
+        self.name = names[0] if required and len(names) == 1 else ""
+        self.active = required
+        self.arguments = "" if self.name else None
+        self.items = []
+
+    def consume(self, token, piece):
+        if token == 9:
+            if not self.names:
+                raise RuntimeError("Unexpected tool call without available tools")
+            if self.active:
+                self.finish()
+            self.active, self.name, self.arguments = True, "", None
+        elif self.active:
+            if token == 32 and self.arguments is None:
+                self.arguments = ""
+            elif self.arguments is None:
+                self.name += piece
+            else:
+                self.arguments += piece
+        return self.active
+
+    def finish(self):
+        name = self.name.strip()
+        if name not in self.names or self.arguments is None:
+            raise RuntimeError("Model produced an unknown or incomplete tool call")
+        try:
+            obj = json.loads(self.arguments)
+            if not isinstance(obj, dict):
+                raise ValueError
+            args = dumps(obj)
+        except ValueError as exc:
+            raise RuntimeError("Model produced invalid tool arguments") from exc
+        if not self.items or self.parallel:
+            self.items.append({"id": "call_" + uuid.uuid4().hex[:20], "type": "function",
+                               "function": {"name": name, "arguments": args}})
 
 
 class Engine:
@@ -114,15 +254,32 @@ class Engine:
         if not isinstance(messages, list) or not messages:
             raise ValueError("messages must be a nonempty list")
         messages = multimodal_messages(messages, self.options.vision_device >= 0)
-        if body.get("n", 1) != 1 or any(body.get(k) for k in ("tools", "tool_choice", "stop", "logprobs")):
-            raise ValueError("Use n=1 and omit tools, custom stops and logprobs")
-        effort = body.get("reasoning_effort", "low")
+        if body.get("n", 1) != 1 or body.get("logprobs"):
+            raise ValueError("Use n=1 and omit logprobs")
+        tools, required = tool_spec(body)
+        names = [x["function"]["name"] for x in tools]
+        parallel = body.get("parallel_tool_calls", True)
+        if not isinstance(parallel, bool):
+            raise ValueError("parallel_tool_calls must be boolean")
+        stops = body.get("stop") or []
+        if isinstance(stops, str):
+            stops = [stops]
+        if not isinstance(stops, list) or any(not isinstance(x, str) or not x for x in stops):
+            raise ValueError("Invalid stop sequence")
+        effort = body.get("reasoning_effort") or "low"
+        effort = {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}.get(effort, effort)
         if effort not in ("low", "high", "max"):
             raise ValueError("reasoning_effort must be low, high or max")
         try:
-            chat = ChatCompletionRequest(messages=messages, reasoning_effort=effort)
+            chat = ChatCompletionRequest(messages=messages, reasoning_effort=effort,
+                                         tools=tools or None, parallel_tool_calls=parallel)
             encoded = self.tokenizer.encode_chat_completion(chat)
-            ids = encoded.tokens
+            ids = list(encoded.tokens)
+            if required:
+                ids.append(9)
+                if len(names) == 1:
+                    ids.extend(self.vocab.encode(names[0], bos=False, eos=False))
+                    ids.append(32)
         except Exception as exc:
             raise ValueError("Invalid Mistral chat history") from exc
         remaining = min(MAX_OUTPUT, self.options.context - len(ids))
@@ -152,6 +309,12 @@ class Engine:
                 packed.append({"height": h, "width": w,
                                "chw_f16": base64.b64encode(chw).decode("ascii")})
             params["images"] = packed
+        enabled = body.get("prefix_cache", True)
+        key = body.get("prompt_cache_key") or body.get("user") or ""
+        if not isinstance(enabled, bool) or not isinstance(key, str) or len(key) > 512:
+            raise ValueError("Invalid prefix_cache or prompt_cache_key")
+        params.update(prefix_cache=enabled, prompt_cache_key=key)
+        params["_compat"] = (names, required, parallel, stops)
         return params
 
     async def start(self):
@@ -213,6 +376,11 @@ class Engine:
             self.lock.release()
 
     async def generate(self, params):
+        params = params.copy()
+        names, required, parallel, stops = params.pop("_compat", ([], False, True, []))
+        calls = Calls(names, required, parallel)
+        pending_text = ""
+        generated = 0
         await self.lock.acquire()
         sent, complete = False, False
         try:
@@ -230,12 +398,19 @@ class Engine:
                     if "error" in event:
                         raise RuntimeError(event["error"])
                     last = decoder.decode(b"", final=True)
-                    if last:
+                    if pending_text:
+                        yield "content", pending_text
+                    if calls.active and event["finish_reason"] == "stop":
+                        calls.finish()
+                        event["finish_reason"] = "tool_calls"
+                        yield "tool_calls", calls.items
+                    elif last and not calls.active:
                         yield field, last
                     yield "done", event
                     break
                 token = event["token"]
-                if token in (BEGIN_THINK, END_THINK):
+                generated += 1
+                if token in (BEGIN_THINK, END_THINK) and not calls.active:
                     last = decoder.decode(b"", final=True)
                     if last:
                         yield field, last
@@ -243,6 +418,21 @@ class Engine:
                     field = "reasoning_content" if token == BEGIN_THINK else "content"
                 elif token != EOS:
                     text = decoder.decode(self.vocab.id_to_byte_piece(token))
+                    if field == "content" and calls.consume(token, text):
+                        continue
+                    if field == "content" and stops:
+                        pending_text += text
+                        hit = min((pending_text.index(x) for x in stops if x in pending_text), default=-1)
+                        if hit >= 0:
+                            if hit:
+                                yield field, pending_text[:hit]
+                            yield "done", dict(finish_reason="stop", prompt_tokens=len(params["ids"]),
+                                               completion_tokens=generated)
+                            break
+                        keep = max((n for x in stops for n in range(1, min(len(x), len(pending_text)+1))
+                                    if pending_text.endswith(x[:n])), default=0)
+                        cut = len(pending_text)-keep
+                        text, pending_text = pending_text[:cut], pending_text[cut:]
                     if text:
                         yield field, text
         finally:
@@ -255,6 +445,7 @@ class Engine:
 
 def usage(stats):
     return {"prompt_tokens": stats["prompt_tokens"], "completion_tokens": stats["completion_tokens"],
+            "prompt_tokens_details": {"cached_tokens": stats.get("cached_tokens", 0)},
             "total_tokens": stats["prompt_tokens"] + stats["completion_tokens"]}
 
 
@@ -317,6 +508,9 @@ def create_app(engine):
                         if (body.get("stream_options") or {}).get("include_usage"):
                             meta = dict(ident, object="chat.completion.chunk", choices=[], usage=usage(value))
                             yield "data: " + dumps(meta) + "\n\n"
+                    elif field == "tool_calls":
+                        for index, call in enumerate(value):
+                            yield chunk({"tool_calls": [dict(call, index=index)]})
                     else:
                         yield chunk({field: value})
             except RuntimeError as exc:
@@ -334,6 +528,9 @@ def create_app(engine):
             async for field, value in engine.generate(params):
                 if field == "done":
                     stats = value
+                elif field == "tool_calls":
+                    msg["tool_calls"] = value
+                    msg["content"] = msg["content"] or None
                 else:
                     msg[field] = msg.get(field, "") + value
         except RuntimeError as exc:

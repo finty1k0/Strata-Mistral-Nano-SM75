@@ -23,7 +23,7 @@ public:
         return slot<resident ? device+size_t(slot)*ExpertBytes : overlay+size_t(slot-resident)*ExpertBytes;
     }
     void extend(Byte* storage,int count,int offset);
-    int restore(int dirty_slots);
+    int restore(int dirty_slots, int protected_slots=0);
     const Byte* host_matrix(int slot, int projection) const {
         return host.get()+size_t(slot)*ExpertBytes+projection*MatrixBytes;
     }

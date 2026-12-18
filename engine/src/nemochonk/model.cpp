@@ -121,6 +121,7 @@ Stage::Stage(int device,int context,int capacity) : arena(device) {
     work.probs=arena.reserve<float>(MQHeads*SparseK*capacity);
     if(context>SparseK) {
         int items=std::max(context,WarmLimit*capacity);
+        work.sort_items=items;
         work.scores=arena.reserve<float>(items);
         work.sorted_scores=arena.reserve<float>(items);
         work.indices=arena.reserve<int>(items);
@@ -412,6 +413,91 @@ Model::Model(const Options& options) : opt(options),pool(opt.threads),logits(Voc
     reset();
     auto sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
     std::fprintf(stderr,"[nano] loaded 40 blocks in %.2f s\n",sec);
+}
+
+void Model::clear_prefix() {
+    snapshots.clear();
+    prefix.clear();
+    prefix_key.clear();
+    caching=false;
+}
+
+void Model::transfer_state(int device, State& snapshot, bool save) {
+    NANO_CU(cudaSetDevice(device));
+    auto& stage=*stages[device];
+    auto& data=snapshot[device];
+    constexpr size_t state=Heads*V*K, history=ConvDim*3;
+    size_t size=0;
+    for(auto& l:stage.layers) if(l.linear) size+=state+history;
+    if(save) data.resize(size);
+    require(data.size()==size,"incomplete prefix state");
+    size_t offset=0;
+    auto copy=[&](float* gpu,size_t n) {
+        float* host=data.data()+offset;
+        NANO_CU(cudaMemcpyAsync(save ? host : gpu,save ? gpu : host,n*sizeof(float),
+            save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,stage.stream));
+        offset+=n;
+    };
+    for(auto& l:stage.layers) if(l.linear) {
+        copy(l.g.state,state);
+        copy(l.g.history,history);
+    }
+    NANO_CU(cudaStreamSynchronize(stage.stream));
+}
+
+void Model::trim_prefix() {
+    // Bound host memory to 16 snapshots (~483 MiB), keeping early and recent cuts.
+    while(snapshots.size()>16) {
+        auto victim=std::next(snapshots.begin());
+        int distance=opt.context+1;
+        for(auto it=victim;std::next(it)!=snapshots.end();++it) {
+            int gap=std::next(it)->first-std::prev(it)->first;
+            if(gap<distance) {distance=gap; victim=it;}
+        }
+        snapshots.erase(victim);
+    }
+}
+
+int Model::begin_prompt(const std::vector<int>& tokens,const std::vector<Image>& images,
+                        bool enabled,const std::string& key) {
+    if(!enabled || !images.empty() || prefix_key!=key) clear_prefix();
+    caching=enabled && images.empty();
+    reset(images);
+    if(!caching) return 0;
+    prefix_key=key;
+    int match=0;
+    // Always run at least one input token to compute fresh logits.
+    while(match+1<int(tokens.size()) && match<int(prefix.size()) &&
+          prefix[match]==tokens[match]) ++match;
+    snapshots.erase(snapshots.upper_bound(match),snapshots.end());
+    if(!snapshots.empty()) {
+        auto& [at,snap]=*snapshots.rbegin();
+        for(int d=0;d<opt.devices;++d) transfer_state(d,snap,false);
+        pos=at;
+    }
+    prefix=tokens;
+    return pos;
+}
+
+void Model::checkpoint() {
+    if(!caching || !pos || snapshots.count(pos)) return;
+    auto& state=snapshots[pos];
+    for(int d=0;d<opt.devices;++d) transfer_state(d,state,true);
+    trim_prefix();
+}
+
+void Model::complete(const std::vector<int>& generated) {
+    if(!caching) return;
+    // The last sampled token (often EOS) has not gone through the model.
+    if(pos<int(prefix.size())) {
+        // A cancelled pipeline drains submitted work. Keep only complete cuts.
+        prefix.resize(pos);
+        snapshots.erase(snapshots.upper_bound(pos),snapshots.end());
+        return;
+    }
+    if(!generated.empty()) prefix.insert(prefix.end(),generated.begin(),generated.end()-1);
+    require(pos==int(prefix.size()),"prefix position mismatch");
+    checkpoint();
 }
 
 void Model::reset(const std::vector<Image>& images) {

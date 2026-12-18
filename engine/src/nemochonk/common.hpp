@@ -69,6 +69,7 @@ struct AttentionWork {
     void* temp;
     size_t temp_bytes;
     int* offsets=nullptr;
+    int sort_items=0;
 };
 
 struct GDP {

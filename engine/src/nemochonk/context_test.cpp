@@ -93,17 +93,19 @@ void check_length(int length) {
 void check_batch(int start,int n) {
     constexpr int W=MQDim*2+IndexDim;
     const int length=start+n;
+    const int items=std::min(length,32768)*n;
     Buffers a;
     BF* cache=a.get<BF>(size_t(length)*W);
     auto* rows=a.get<Scratch>(n);
     AttentionWork w{};
     w.probs=a.get<float>(SparseK*MQHeads*n);
-    w.scores=a.get<float>(length*n);
-    w.sorted_scores=a.get<float>(length*n);
-    w.indices=a.get<int>(length*n);
-    w.selected=a.get<int>(length*n);
+    w.scores=a.get<float>(items);
+    w.sorted_scores=a.get<float>(items);
+    w.indices=a.get<int>(items);
+    w.selected=a.get<int>(items);
     w.offsets=a.get<int>(n+1);
-    w.temp_bytes=std::max(gpu::sort_bytes(length),gpu::segmented_bytes(length,n));
+    w.sort_items=items;
+    w.temp_bytes=std::max(gpu::sort_bytes(length),gpu::segmented_bytes(items/n,n));
     w.temp=a.get<Byte>(w.temp_bytes);
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> uniform(-1.f,1.f);
@@ -145,6 +147,8 @@ int main(int argc, char** argv) {
         check_batch(2017,61);
         check_batch(2048,256);
         check_batch(6144,255);
+        check_batch(32760,33);
+        check_batch(66001,17);
         check_length(4096);
         check_length(131072);
         if(argc==2 && std::string(argv[1])=="--full") check_length(1048576);

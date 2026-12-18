@@ -557,6 +557,14 @@ __global__ void segments(int* off,int count,int batch) {
 }
 void attention(Scratch* t, AttentionWork w, uint16_t* cache, int pos, Stream s,int batch) {
     int count=pos+batch;
+    // Limit score storage without shrinking the dense or MoE batch. Each
+    // tile writes only its own KV rows and masks later keys in that tile.
+    if(batch>1 && w.sort_items && count>w.sort_items/batch) {
+        const int tile=std::max(1,w.sort_items/count);
+        for(int j=0;j<batch;j+=tile)
+            attention(t+j,w,cache,pos+j,s,std::min(tile,batch-j));
+        return;
+    }
     // Each query sees only its own causal prefix even when the whole block
     // has been written. Blocks straddling the dense boundary use scalar calls.
     if(batch>1 && pos<SparseK && count>SparseK) {
