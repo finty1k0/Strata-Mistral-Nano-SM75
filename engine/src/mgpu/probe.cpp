@@ -258,7 +258,10 @@ DirectTest direct_data_test(int from, int to) {
     if (!a.alloc(from, kN * 4) || !b.alloc(to, kN * 4) || !s.create(from)) return r;
     {
         DeviceGuard g(from);
-        if (cudaMemcpy(a.get(), h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess) { (void) cudaGetLastError(); return r; }
+        // A pageable upload may return after staging. The nonblocking peer
+        // stream below does not wait for this device's default stream.
+        if (cudaMemcpy(a.get(), h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) { (void) cudaGetLastError(); return r; }
     }
     {
         DeviceGuard g(to);

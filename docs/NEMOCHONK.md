@@ -17,7 +17,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3
 cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
   -DSTRATA_BUILD_NEMOCHONK=ON -DSTRATA_BUILD_INKLING=OFF -DSTRATA_BUILD_TESTS=ON
-cmake --build build -j 6 --target strata-nemochonk strata-topo quant_selftest mgpu_transport_test mgpu_probe_test nano_context_test nano_vision_probe
+cmake --build build -j 6 --target strata-nemochonk strata-topo quant_selftest mgpu_transport_test mgpu_probe_test nano_context_test nano_vision_probe nano_parallel_test nano_wide_test
 ctest --test-dir build -R '^(nano_self_test|nano_context_test|mgpu_transport_test|mgpu_probe_test|quant_selftest)$' --output-on-failure
 build/strata-topo --devices 0,1,2,3 --no-doorbell --json --out topo.json
 ```
@@ -31,14 +31,15 @@ required by the native engine. Set `MODEL` to the directory containing `params.j
 
 ```sh
 export MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview"
+export NANO_TENSOR_DECODE=1
 python terminal/serve/nemochonk.py --engine build/strata-nemochonk --model "$MODEL" \
-  --devices 4 --threads 10 --hot-per-layer 192 --context 1048576 --vision-device 1 \
+  --devices 4 --threads 8 --wide-prefill --hot-per-layer 192 --context 1048576 --vision-device 1 \
   --profile ./nano.profile --prompt 'What is the capital of France?'
 ```
 
 Replace `--prompt '...'` with `--serve --port 8095` for a persistent server on
-loopback. The CLI displays the final answer only. Include enough output tokens
-for both reasoning and the answer. The settings are low effort and greedy by
+loopback by default. Set `NANO_HOST=0.0.0.0` to listen on all IPv4 interfaces on a trusted network. The CLI displays the final answer only. Reasoning and the answer share a 131072-token limit.
+If omitted, the output budget is the smaller of that limit and the remaining context. The settings are low effort and greedy by
 default. Use `temperature=1`, `top_p=1`, `min_p=0.005` for the model card's sampling
 settings.
 
@@ -84,15 +85,43 @@ The largest single image needs 3025 feature tokens plus 55 delimiters.
 ## Placement
 
 The four-card split is fixed at decoder blocks 11, 20 and 29. Each card owns seven
-MoE layers, two MQA caches and only its local GDP state. The two end cards carry
-the input embedding and output projection respectively. Strata probes each link,
+MoE layers, two MQA caches and only its local GDP state. The first card carries
+the input embedding. Strata probes each link,
 uses verified peer copies and falls back to pinned host memory if necessary.
 `--host-staged` disables the peer path. Choose device order with
 `CUDA_VISIBLE_DEVICES`. The counts 1, 2 and 3 have alternate static splits and
 need their own memory budget.
 
+### Decode on four peer-connected cards
+
+`--parallel-dense` partitions the combined GDP Q/K/V/gate projection, the
+four dense FFNs and the vocabulary head by output row across all four cards.
+Each dot product uses its original FP32 reduction. Only inputs and output rows
+move over PCIe. In the basic split the shared expert, routed experts and recurrent state stay
+on the card responsible for their block. Without the flag the last GPU
+owns the entire output head. A failed peer-data check, a measured directed
+link below 4 GB/s, a different device count or `--host-staged` selects the
+local path. Check the startup log for the chosen path.
+
+CUDA 12+ builds use grid-constant arguments for the MXFP4 expert kernels.
+Greedy generation without top scores reads back the winning token ID. Sampling
+and top-score requests still retrieve all logits. With GCC's OpenMP runtime,
+`GOMP_SPINCOUNT=0` lets idle CPU workers sleep. Tune with your own workload.
+
+For timing diagnostics set `NANO_DECODE_TRACE=1`. The process samples single-token
+steps every 16 epochs and prints aggregate CUDA event intervals in milliseconds.
+The hot interval includes any dispatch delay. Cold wait measures the uncovered
+part of host work and upload, not total host computation. Wall time excludes
+sampling and frontend work. No prompts or generated tokens are logged by this
+instrumentation.
+
+With tests enabled, build `nano_parallel_test` and run
+`build/src/nemochonk/nano_parallel_test "$MODEL"` to compare serial and
+four-device BF16 projections byte for byte. This test requires the weights
+and four peer-capable devices. It is separate from the normal test suite.
+
 The GPU holds 9.310 GiB of BF16 backbone weights. Each additional hot slot per
-MoE layer costs 28 × 3.1875 MiB across the four cards. A setting of 192 slots
+MoE layer costs 28 × 3.1875 MiB across the four cards. A fixed setting of 192 slots
 keeps 29.154 GiB of weights on GPU including 3.110 GiB for vision, and 27.891 GiB
 of routed weights in RAM. An expert lives in one tier. Unused FP8 quantization
 metadata and MTP tensors are skipped. Each session allocates 10 KiB per position for all
@@ -111,6 +140,95 @@ fills synthetic sparse attention caches at 4096, 131072 and 1048576 positions.
 It checks the selected 2048 positions and compares the attention output to a
 CPU reference. This measures one layer and does not evaluate a long document.
 
+### Cold expert dispatch
+
+The CPU kernel reads two packed MXFP4 blocks together. Separate exponent
+storage keeps the 32-byte code loads contiguous. W1 produces 64 intermediate
+values per task, then quantizes and prepares them for W2 immediately. The
+AVX2 path uses the same two accumulation chains and final reduction as the
+Strata reference dot. The self-test compares each row of both projections.
+
+Three configurations are available for the four-card system.
+
+| Flags | Expert placement |
+| --- | --- |
+| `--parallel-dense` | Fixed resident count, same GPU as the current layer |
+| `--peer-experts` | Fixed count, experts run on GPU (stage + 2) modulo 4 |
+| `--elastic-experts` | Peer scheduling with automatic resident counts |
+
+The last two modes enable dense splitting as well. With verified P2P, the
+second GPU runs resident experts while the layer GPU processes attention and
+the shared FFN. The CPU works on the remaining experts. Sending latent input
+and the individual results leaves the weighted reduction on the layer GPU.
+The stream waits only when the results are needed. If peer checks fail the
+engine uses local expert banks with the configured base count.
+
+Elastic placement happens at load time after KV, vision, transport and
+workspace allocations. It reserves 1152 MiB on each GPU, another 128 MiB on
+GPU 0 and another 1408 MiB on the vision device. It rounds the available
+slots down to groups of eight per layer, capped at 512. In elastic mode
+`--hot-per-layer` is a minimum. Insufficient space triggers a startup error
+before the next bank is allocated. Decreasing the minimum only helps on a
+card too small to hold the base slots. Use fixed mode to cap consumption.
+
+The example launcher uses `NANO_EXPERT_MODE=elastic`. Set it to `peer` or
+`local` to keep the old memory budget. Moving experts between GPU and CPU
+can change floating-point rounding and generated sequences, even at zero
+temperature. Keep the same profile and slot counts for exact comparisons.
+
+### Long prompt prefill
+
+With four stages and `--pipeline-prefill`, a single prompt of at least 64
+tokens can occupy all four stages at once. Each stage processes eight-token
+chunks in sequence. Strata transport events protect the GPU buffers and a
+bounded handoff orders host-side submissions. The final chunk and generation
+run through the ordinary path. GPU workers and cold-expert tasks share an
+OpenMP team, bounded by the available CPU count and `threads + 4`. Cold
+experts reduce in route order. Cancellation closes the input to the pipeline
+and drains the outstanding chunks before the next request resets its state.
+
+The example launcher enables this with `NANO_PIPELINE_PREFILL=1`. Set it to
+zero before startup to compare the original sequential path on the same
+prompt and the same frozen expert profile. This does not cache prompts.
+
+### Turing Tensor Core paths
+
+The optimized example above enables `--wide-prefill` and `NANO_TENSOR_DECODE=1`.
+The former implies pipeline, elastic experts and row splitting. On four
+peer-connected GPUs, fresh prompts of 512 through 32,768 tokens run in
+blocks of 128 (below 4,096 tokens) or 256. Short tails, the final logits
+and prompts outside that range use the small kernels. Dense products in
+wide blocks convert BF16 weights and FP32 inputs to FP16 with FP32
+accumulation. A warp shares each routed expert across up to eight tokens.
+Each pair of signed INT8 m8n8k16 operations covers one MXFP4 scale group.
+The segmented attention sort masks future positions before selecting keys.
+Four MQA heads share each KV read. The batched attention test compares
+all outputs against scalar execution, including the 2,048-key boundary.
+
+For wide prefill each stage holds local FP16 copies of the other cards'
+rows of its GDP input projections and dense FFNs. The local BF16 shard
+is converted for each batch. This removes inter-stage waits for those
+projections. Expert and stage-boundary transfers still use PCIe. Decode
+uses the original distributed BF16 shards. Reserving replicas leaves
+fewer expert slots and can shift individual experts between CPU and GPU.
+
+The wide path can use the part of the KV allocation above position 32,768
+as temporary expert storage. RAM retains the backing copy. A longer request
+can overwrite these slots with KV rows. Each bank restores just the slots
+intersecting the maximum submitted KV prefix before the next eligible
+prefill. This can cost extra time after very long requests. The high-water
+mark is recorded before submission to cover cancellation. Pixtral projection weights
+remain in RAM between images and stream to the vision GPU on demand.
+Omit `--wide-prefill` for eight-token blocks and a
+resident vision tower. Set `NANO_PREFILL_TRACE=1` for sampled stage timings.
+
+Decode uses separate INT8 MMA instructions for the two matrices of each
+GPU-routed expert. An 8 by 8 tile pairs eight K32 groups. The diagonal
+contains the matching dot products. Restoring each to its original lane
+keeps the DP4A scale and FP32 reduction order. Set `NANO_TENSOR_DECODE=0` to compare DP4A. The bare executable defaults to DP4A.
+Run `nano_wide_test MODEL_DIR` to compare the two decode kernels and the
+grouped prefill implementation with actual checkpoint weights.
+
 ## Arithmetic and scope
 
 The [Mistral reference implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia)
@@ -118,7 +236,7 @@ defines the layer layout, Gated DeltaProduct, shortcut routing and the
 three-stream residual. SM75 uses BF16 storage expanded in registers for FP32
 matrix-vector products, FP32 recurrent state and residuals, and BF16 K, V and
 index keys. The expert matrices keep the checkpoint's E2M1 codes and E8M0
-scales. Activations use Q8_0, with AVX2 on CPU and DP4A on GPU. These choices
+scales. Activations use Q8_0, with AVX2 on CPU and IMMA or DP4A on GPU. These choices
 change rounding and can change token selection compared with the official MXFP8
 path. This engine does not implement tools, MTP, concurrent sessions or
 prefix reuse. Every request starts from a fresh recurrent state.

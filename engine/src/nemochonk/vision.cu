@@ -150,7 +150,7 @@ struct Block {
     const BF *q, *k, *v, *o, *gate, *up, *down;
 };
 
-void linear(cublasHandle_t handle,float* workspace,const BF* w,const float* x,float* out,
+void projection(cublasHandle_t handle,float* workspace,const BF* w,const float* x,float* out,
             int n,int k,int rows,bool add=false) {
     float one=1.f,beta=add ? 1.f : 0.f;
     expand_weight<<<(k*rows+255)/256,256>>>(w,workspace,k*rows);
@@ -181,8 +181,19 @@ struct VisionEncoder::Impl {
     const BF *patch, *initial_norm, *final_norm, *merger, *adapter_in, *adapter_out;
     Block layers[LayersV];
 
-    Impl(Checkpoint& cp,int device) : weights(device) {
+    // Leave room for the routed experts. Only projections use the staging
+    // buffer, and their expansion and GEMM are ordered on the same stream.
+    std::vector<std::unique_ptr<BF[]>> host;
+    Impl(Checkpoint& cp,int device,bool stream_weights) : weights(device) {
         auto get=[&](const std::string& k,std::vector<int64_t> shape) {
+            if(stream_weights && shape.size()>1) {
+                size_t size=1;
+                for(auto d:shape) size*=d;
+                require(size<=4*Width*Width,"oversize vision projection");
+                BF* dst=host.emplace_back(new BF[size]).get();
+                cp.host_bf16(k+".weight",shape,dst);
+                return dst;
+            }
             return cp.tensor_bf16(weights,k+".weight",shape);
         };
         patch=get("vision_encoder.patch_conv",{Width,3,Patch,Patch});
@@ -214,6 +225,15 @@ struct VisionEncoder::Impl {
         DeviceArena temp(weights.device);
         int cols=img.width/Patch,n=cols*(img.height/Patch),merged=n/4;
         auto* workspace=temp.reserve<float>(4*Width*Width);
+        BF* staging=host.empty()? nullptr : temp.reserve<BF>(4*Width*Width);
+        auto linear=[&](cublasHandle_t h,float* work,const BF* w,const float* src,float* dst,
+                        int count,int cols,int rows,bool add=false) {
+            if(staging) {
+                NANO_CU(cudaMemcpy(staging,w,size_t(cols)*rows*sizeof(BF),cudaMemcpyHostToDevice));
+                w=staging;
+            }
+            projection(h,work,w,src,dst,count,cols,rows,add);
+        };
         auto* pixels=temp.reserve<half>(img.pixels.size());
         auto* x=temp.reserve<float>(n*Width);
         auto* norm=temp.reserve<float>(n*Width);
@@ -265,7 +285,7 @@ struct VisionEncoder::Impl {
     }
 };
 
-VisionEncoder::VisionEncoder(Checkpoint& cp,int device) : impl(std::make_unique<Impl>(cp,device)) {}
+VisionEncoder::VisionEncoder(Checkpoint& cp,int device,bool stream_weights) : impl(std::make_unique<Impl>(cp,device,stream_weights)) {}
 VisionEncoder::~VisionEncoder() { if(impl) cudaSetDevice(impl->weights.device); }
 int VisionEncoder::device() const {return impl->weights.device;}
 size_t VisionEncoder::bytes() const {return impl->weights.used;}

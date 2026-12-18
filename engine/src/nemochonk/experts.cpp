@@ -30,6 +30,7 @@ void ExpertBank::load(Checkpoint& source, DeviceArena& arena, const std::string&
 
     // Keep exactly one resident copy of every expert, with no full host mirror.
     device=arena.reserve<Byte>(slots*ExpertBytes);
+    resident=slots;
     host.reset(new Byte[(Experts-slots)*ExpertBytes]);
     std::vector<Byte> raw(ExpertBytes);
     for(int i=0;i<Experts;++i) {
@@ -39,8 +40,8 @@ void ExpertBank::load(Checkpoint& source, DeviceArena& arena, const std::string&
             NANO_CU(cudaMemcpy(device+size_t(pos)*ExpertBytes,raw.data(),ExpertBytes,cudaMemcpyHostToDevice));
         } else {
             Byte* p=host.get()+size_t(-pos-1)*ExpertBytes;
-            repack_matrix(raw.data(),p);
-            repack_matrix(raw.data()+MatrixBytes,p+MatrixBytes);
+            repack_cold(raw.data(),p);
+            repack_cold(raw.data()+MatrixBytes,p+MatrixBytes);
         }
     }
 }
@@ -81,52 +82,53 @@ Dispatch ExpertBank::select(const float* logits) {
     return d;
 }
 
+Dispatch ExpertBank::select_wide(const float* logits) {
+    auto d=route(logits,bias.data(),extended.data(),counts,device);
+    hits+=d.gpu.selected.n;
+    return d;
+}
+
+void ExpertBank::extend(Byte* storage,int count,int offset) {
+    first_slot=offset;
+    overlay=storage+size_t(offset)*ExpertBytes;
+    extra=std::min(Experts-resident,count);
+    extended=placement;
+    for(int& slot:extended) if(slot<0 && -slot<=extra) slot=resident-slot-1;
+    restore(first_slot+extra);
+}
+
+// Populate the temporary cache from the original CPU-resident copy. Restore
+// adjacent K indices from the half-block layout without requantizing.
+int ExpertBank::restore(int dirty_slots) {
+    // Every MQA layer writes a contiguous prefix. Intersect its high-water
+    // mark with this bank's range, including a partially overwritten slot.
+    int touched=std::clamp(dirty_slots-first_slot,0,extra);
+    if(!touched) return 0;
+    std::vector<Byte> buf(ExpertBytes);
+    for(int slot=0;slot<touched;++slot) {
+        for(int m=0;m<2;++m) {
+            const auto* src=host_matrix(slot,m);
+            auto* dst=buf.data()+m*MatrixBytes;
+            for(int i=0;i<Groups;++i) for(int j=0;j<8;++j) {
+                unsigned a=src[i*16+j*2],b=src[i*16+j*2+1];
+                dst[i*16+j]=(a&15)|(b<<4);
+                dst[i*16+j+8]=(a>>4)|(b&240);
+            }
+            std::copy_n(src+Groups*16,Groups,dst+Groups*16);
+        }
+        NANO_CU(cudaMemcpy(overlay+slot*ExpertBytes,buf.data(),ExpertBytes,cudaMemcpyHostToDevice));
+    }
+    return touched;
+}
+
 HostPool::HostPool(int nthreads) : threads(nthreads) {
     using namespace quant;
     auto* dk=dot_kernel(Type::MXFP4,Arith::Avx2,Isa::Avx2);
     auto* ak=act_kernel(Type::Q8_0,Arith::Avx2,Isa::Avx2);
     require(caps().avx2 && dk && ak,"Nano requires AVX2, FMA and F16C");
     require(threads>=1 && threads<=omp_get_num_procs(),"invalid CPU thread count");
-    dot=dk->fn; quantize=ak->fn;
+    quantize=ak->fn;
     std::fprintf(stderr,"[nano] CPU %s x %s, %d threads\n",dk->name,ak->name,threads);
 }
 
-void HostPool::run(const ExpertBank& layer, const Slice& cpu, const float* x, float* partial) {
-    if(!cpu.n) { std::fill_n(partial,Latent,0.f); return; }
-    quantize(x,qx,Latent);
-    const Byte* w1[Top];
-    const Byte* w2[Top];
-    for(int i=0;i<cpu.n;++i) {
-        w1[i]=layer.host_matrix(cpu.slot[i],0);
-        w2[i]=layer.host_matrix(cpu.slot[i],1);
-    }
-    // Split on 32-row boundaries so a worker can quantize W1's output immediately.
-    // This region runs while the device executes the mixer and its own expert list.
-    #pragma omp parallel num_threads(threads)
-    {
-        #pragma omp for schedule(static)
-        for(int group=0;group<cpu.n*(FF/32);++group) {
-            int job=group/(FF/32), block=group%(FF/32);
-            auto* y=hidden[job]+block*32;
-            for(int k=0;k<32;++k) {
-                float v;
-                dot(Latent,&v,w1[job]+(block*32+k)*(Latent/32)*17,qx);
-                float a=v>0 ? 16.f*std::tanh(v/16.f) : 0.f;
-                y[k]=a*a;
-            }
-            quantize(y,qhidden[job]+block*34,32);
-        }
-        #pragma omp for schedule(static)
-        for(int row=0;row<cpu.n*Latent;++row) {
-            int j=row/Latent, r=row%Latent;
-            dot(FF,&output[j][r],w2[j]+r*(FF/32)*17,qhidden[j]);
-        }
-        #pragma omp for schedule(static)
-        for(int i=0;i<Latent;++i) {
-            float y=0;
-            for(int j=0;j<cpu.n;++j) y+=cpu.weight[j]*output[j][i];
-            partial[i]=y;
-        }
-    }
-}
 } // namespace strata::nano

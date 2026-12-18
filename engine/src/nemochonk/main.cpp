@@ -30,7 +30,7 @@ int integer(const std::string& text) {
 struct Request {
     std::vector<int> ids;
     std::vector<Image> images;
-    int max_tokens=64,seed=0,top=0,chunk=MaxChunk;
+    int max_tokens=0,seed=0,top=0,chunk=MaxChunk;
     double temperature=0, top_p=1, min_p=0;
     explicit Request(const std::string& line, int context) {
         std::string error;
@@ -65,7 +65,8 @@ struct Request {
                     (!integral || std::floor(z->n)==z->n),"invalid "+name);
             return z->n;
         };
-        max_tokens=int(get("max_tokens",std::min(64,context-int(ids.size())),1,context-ids.size(),true));
+        const int limit=std::min(131072,context-int(ids.size()));
+        max_tokens=int(get("max_tokens",limit,1,limit,true));
         seed=int(get("seed",0,0,2147483647,true));
         top=int(get("top",0,0,100,true));
         chunk=int(get("chunk",MaxChunk,1,MaxChunk,true));
@@ -109,7 +110,7 @@ void generate(Model& model,const Request& req) {
     model.reset(req.images);
     auto encoded=Clock::now();
     int token=req.ids.back(), made=0;
-    size_t cursor=0;
+    size_t cursor=req.chunk==MaxChunk ? model.prefill(req.ids.data(),int(req.ids.size()),cancelled) : 0;
     int batch=req.chunk;
     while(cursor<req.ids.size() && !cancelled) {
         while(cursor+batch>req.ids.size()) batch/=2;
@@ -118,10 +119,12 @@ void generate(Model& model,const Request& req) {
         cursor+=batch;
     }
     for(;made<req.max_tokens && !cancelled;) {
-        const auto& logits=made ? model.process(&token,1,true)
-                                : model.process(req.ids.data()+cursor,batch,true);
+        int next=0;
+        int* fast=req.temperature==0 && !req.top ? &next : nullptr;
+        const auto& logits=made ? model.process(&token,1,true,fast)
+                                : model.process(req.ids.data()+cursor,batch,true,fast);
         if(!made) first=Clock::now();
-        token=sample(logits,req,rng);
+        token=fast ? next : sample(logits,req,rng);
         ++made;
         std::cout<<"{\"token\":"<<token;
         if(req.top) {
@@ -167,9 +170,15 @@ int run(int argc,char** argv) {
         else if(arg=="--profile") opts.profile=next();
         else if(arg=="--vision-device") opts.vision_device=integer(next());
         else if(arg=="--host-staged") opts.host_staged=true;
+        else if(arg=="--parallel-dense") opts.parallel_dense=true;
+        else if(arg=="--pipeline-prefill") opts.pipeline=true;
+        else if(arg=="--wide-prefill") opts.wide=opts.pipeline=opts.elastic_experts=opts.peer_experts=opts.parallel_dense=true;
+        else if(arg=="--peer-experts") opts.peer_experts=opts.parallel_dense=true;
+        else if(arg=="--elastic-experts") opts.elastic_experts=opts.peer_experts=opts.parallel_dense=true;
         else if(arg=="--help") {
             std::cout<<"strata-nemochonk --model DIR [--devices 4] [--threads 10] [--hot-per-layer 224] "
-                       "[--context 8192] [--profile FILE] [--vision-device ORDINAL] [--host-staged] | --self-test\n"
+                       "[--context 8192] [--profile FILE] [--vision-device ORDINAL] [--host-staged] [--parallel-dense] "
+                       "[--peer-experts] [--elastic-experts] [--pipeline-prefill] [--wide-prefill] | --self-test\n"
                        "Read JSONL requests on stdin, e.g. {\"ids\":[1,3,21424,4],\"max_tokens\":32}\n";
             return 0;
         } else throw std::runtime_error("unknown argument "+arg);

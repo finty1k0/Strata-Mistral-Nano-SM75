@@ -16,6 +16,7 @@ float expand(BF x) { return std::bit_cast<float>(uint32_t(x)<<16); }
 float sigmoid(float x) { return 1.f/(1.f+std::exp(-x)); }
 template<class T> void put(T* dst,const T* src,size_t n) {
     NANO_CU(cudaMemcpy(dst,src,n*sizeof(T),cudaMemcpyHostToDevice));
+    NANO_CU(cudaStreamSynchronize(nullptr)); // tests consume data on a nonblocking stream
 }
 template<class T> T* upload(DeviceArena& arena,const std::vector<T>& values) {
     T* dst=arena.reserve<T>(values.size());
@@ -118,7 +119,7 @@ void check_gdp(Stage& a,std::mt19937& rng) {
         Floats qkv(ConvDim),gate(GDPOut),beta(Heads*Steps),decay(Heads),expected(GDPOut);
         for(auto* row:{&qkv,&gate,&beta,&decay})
             for(auto& z:*row) z=(int(rng()%2001)-1000)/512.f;
-        put(t->qkv,qkv.data(),ConvDim); put(t->gate,gate.data(),GDPOut);
+        put(t->qkv,qkv.data(),ConvDim); put(t->qkv+ConvDim,gate.data(),GDPOut);
         put(t->beta,beta.data(),beta.size()); put(t->decay,decay.data(),Heads);
         gpu::gdp(g,t,a.stream);
         for(int i=0;i<ConvDim;++i) {
@@ -209,6 +210,8 @@ void check_experts(Stage& a,std::mt19937& rng) {
     Bytes q(FF/32*34);
     for(int j=0;j<2;++j) {
         int k=j?FF:Latent;
+        require(check_cold_kernel(weights.data()+j*MatrixBytes,j?h.data():x.data(),k),
+                "cold AVX2 mismatch");
         auto& out=j?y:h;
         act->fn(j?h.data():x.data(),q.data(),k);
         repack_matrix(weights.data()+j*MatrixBytes,packed.data());
@@ -239,6 +242,23 @@ int self_test() {
     if(cudaGetDeviceCount(&n)!=cudaSuccess || !n) return 77;
     std::mt19937 rng(952);
     Stage stage(0,8192);
+    {
+        Floats scores(Vocab,-100.f);
+        int* work=stage.arena.reserve<int>(256);
+        float* data=stage.arena.reserve<float>(Vocab);
+        auto check_id=[&](int expected) {
+            put(data,scores.data(),Vocab);
+            gpu::greedy(data,work,stage.stream);
+            NANO_CU(cudaStreamSynchronize(stage.stream));
+            int id=-1;
+            NANO_CU(cudaMemcpy(&id,work,sizeof(id),cudaMemcpyDeviceToHost));
+            require(id==expected,"greedy selection expected "+std::to_string(expected)+" got "+std::to_string(id));
+        };
+        check_id(0);
+        scores.back()=-1; check_id(Vocab-1);
+        scores[708]=scores[78880]=-1; check_id(708);
+        scores[3000]=NAN; check_id(-1);
+    }
     check_image_grid(stage);
     check_dense(stage,rng);
     check_gdp(stage,rng);

@@ -53,6 +53,9 @@ struct Hot {
     const Byte* base;
     Slice selected;
 };
+struct HotBatch {
+    Hot jobs[MaxChunk];
+};
 
 struct QuantWork {
     alignas(16) signed char q[Top*FF];
@@ -65,6 +68,7 @@ struct AttentionWork {
     int *indices, *selected;
     void* temp;
     size_t temp_bytes;
+    int* offsets=nullptr;
 };
 
 struct GDP {
@@ -74,7 +78,7 @@ struct GDP {
 
 struct Scratch {
     float residual[Boundary], normalized[D], shortcut[D], update[D], shared[D];
-    float qkv[ConvDim], gate[GDPOut], decay[Heads], beta[Heads*Steps], mixer[MQHeads*MQDim];
+    float qkv[ConvDim+GDPOut], decay[Heads], beta[Heads*Steps], mixer[MQHeads*MQDim];
     float ff[12288], latent[Latent], cold[Latent];
     float index_input[D], index_key[IndexDim], index_query[IndexHeads*IndexDim], index_weights[IndexHeads];
     Routing route;
@@ -82,16 +86,22 @@ struct Scratch {
 };
 
 namespace gpu {
+void greedy(const float* logits, int* work, Stream s);
 void embed(const BF* embedding, int id, float* residual, Stream s);
-void read(Wide w, const float* residual, float* x, Stream s);
-void write(Wide w, float* residual, const float* a, const float* b, Stream s);
+void read(Wide w, const float* residual, float* x, Stream s,int n=1);
+void write(Wide w, float* residual, const float* a, const float* b, Stream s,int n=1);
 void gemv(const BF* w, int rows, int cols, const float* x, float* y, Stream s, int batch=1);
-void activate(float* x, int size, Stream s);
-void gdp(GDP g, Scratch* t, Stream s);
-void layer_norm(float* dst, const float* src, const BF* weight, const BF* bias, int n, Stream s);
+void activate(float* x, int size, Stream s,int n=1);
+void gdp(GDP g, Scratch* t, Stream s,int n=1);
+void layer_norm(float* dst, const float* src, const BF* weight, const BF* bias, int n, Stream s,int batch=1);
 size_t sort_bytes(int n);
-void attention(Scratch* t, AttentionWork work, uint16_t* cache, int pos, Stream s);
-void experts(Hot plan, Scratch* t, Stream s);
+size_t segmented_bytes(int count,int batch);
+void attention(Scratch* t, AttentionWork work, uint16_t* cache, int pos, Stream s,int batch=1);
+bool tensor_decode();
+void experts(Hot plan, Scratch* t, Stream s,bool tensor=tensor_decode());
+void experts_batch(HotBatch plan,Scratch* t,Stream s);
+void combine_batch(HotBatch plan,Scratch* t,const BF* norm,Stream s);
+void copy_batch(float* dst,const float* src,int width,int count,Stream stream);
 void combine(Hot plan, Scratch* t, const BF* norm, Stream s);
 } // namespace gpu
 } // namespace strata::nano

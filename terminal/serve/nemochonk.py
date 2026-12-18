@@ -1,7 +1,7 @@
 """Mistral 5 Nano Preview image and text CLI and local chat API for strata-nemochonk.
 
 Use the checkpoint's own Tekken tokenizer, model settings and chat formatting.
-One subprocess and one active request. The HTTP listener binds to loopback only.
+One subprocess and one active request. NANO_HOST overrides the loopback default.
 """
 import argparse
 import asyncio
@@ -23,6 +23,7 @@ from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 MODEL_ID = "mistral-5-nano"
+MAX_OUTPUT = 131072
 BEGIN_THINK, END_THINK, EOS = 34, 35, 2
 MAX_IMAGES = 8
 MAX_IMAGE_BYTES = 32 << 20
@@ -124,11 +125,13 @@ class Engine:
             ids = encoded.tokens
         except Exception as exc:
             raise ValueError("Invalid Mistral chat history") from exc
-        remaining = self.options.context - len(ids)
+        remaining = min(MAX_OUTPUT, self.options.context - len(ids))
         if remaining <= 0:
             raise ValueError(f"Prompt has {len(ids)} tokens and exceeds the context")
-        params = dict(ids=ids, max_tokens=body.get("max_completion_tokens",
-                      body.get("max_tokens", min(512, remaining))),
+        budget = body.get("max_completion_tokens")
+        if budget is None:
+            budget = body.get("max_tokens")
+        params = dict(ids=ids, max_tokens=remaining if budget is None else budget,
                       temperature=body.get("temperature", 0.0),
                       top_p=body.get("top_p", 1.0), min_p=body.get("min_p", 0.005),
                       seed=body.get("seed", 0))
@@ -160,6 +163,16 @@ class Engine:
             cmd += ["--profile", str(o.profile.resolve())]
         if o.host_staged:
             cmd += ["--host-staged"]
+        if o.parallel_dense:
+            cmd += ["--parallel-dense"]
+        if o.pipeline_prefill:
+            cmd += ["--pipeline-prefill"]
+        if o.wide_prefill:
+            cmd += ["--wide-prefill"]
+        if o.elastic_experts:
+            cmd += ["--elastic-experts"]
+        elif o.peer_experts:
+            cmd += ["--peer-experts"]
         if o.vision_device >= 0:
             cmd += ["--vision-device", str(o.vision_device)]
         env = os.environ.copy()
@@ -266,6 +279,7 @@ def create_app(engine):
         return {"status": "ok", "model": MODEL_ID, "context": engine.options.context,
                 "vision": engine.options.vision_device >= 0,
                 "vision_device": engine.options.vision_device,
+                "max_output_tokens": min(MAX_OUTPUT, engine.options.context - 1),
                 "busy": engine.lock.locked()}
 
     @app.get("/v1/models")
@@ -273,6 +287,7 @@ def create_app(engine):
         modalities = ["text", "image"] if engine.options.vision_device >= 0 else ["text"]
         return {"object": "list", "data": [{"id": MODEL_ID, "object": "model",
                 "created": 0, "owned_by": "local", "max_model_len": engine.options.context,
+                "max_output_tokens": min(MAX_OUTPUT, engine.options.context - 1),
                 "input_modalities": modalities, "output_modalities": ["text"]}]}
 
     @app.post("/v1/chat/completions")
@@ -356,6 +371,16 @@ def main():
     p.add_argument("--hot-per-layer", type=int, default=224)
     p.add_argument("--threads", type=int, default=10)
     p.add_argument("--host-staged", action="store_true")
+    p.add_argument("--parallel-dense", action="store_true",
+                   help="Split large BF16 projections over four verified P2P GPUs")
+    p.add_argument("--pipeline-prefill", action="store_true",
+                   help="Pipeline independent chunks of a single long prompt across four stages")
+    p.add_argument("--wide-prefill", action="store_true",
+                   help="Use Turing tensor cores and temporary expert cache for large prompts")
+    p.add_argument("--peer-experts", action="store_true",
+                   help="Run resident experts on a second GPU alongside the mixer")
+    p.add_argument("--elastic-experts", action="store_true",
+                   help="Size peer expert banks from free VRAM after allocating KV and vision")
     p.add_argument("--vision-device", type=int, default=-1,
                    help="Visible CUDA ordinal for Pixtral weights (-1 disables vision)")
     p.add_argument("--image", action="append", type=Path, default=[],
@@ -364,7 +389,7 @@ def main():
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--serve", action="store_true")
     group.add_argument("--prompt")
-    p.add_argument("--max-tokens", type=int, default=512)
+    p.add_argument("--max-tokens", type=int, help="Defaults to available context, up to 131072")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--reasoning-effort", choices=["low", "high", "max"], default="low")
     p.add_argument("--port", type=int, default=8095)
@@ -376,7 +401,7 @@ def main():
     engine = Engine(args)
     if args.serve:
         import uvicorn
-        uvicorn.run(create_app(engine), host="127.0.0.1", port=args.port, access_log=False)
+        uvicorn.run(create_app(engine), host=os.environ.get("NANO_HOST", "127.0.0.1"), port=args.port, access_log=False)
     else:
         asyncio.run(cli(engine, args))
 

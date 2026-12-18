@@ -40,8 +40,12 @@ class Checkpoint {
     void copy(const Entry& e, void* dst, bool gpu);
 public:
     explicit Checkpoint(const std::string& dir);
+    void read_rows(const std::string& key, int rows, int cols, int first, int count, BF* dst);
     BF* tensor_bf16(DeviceArena& a, const std::string& key, const std::vector<int64_t>& shape);
     const BF* matrix(DeviceArena& a, const std::string& key, int rows, int cols=0);
+    void host_bf16(const std::string& key,const std::vector<int64_t>& shape,BF* dst) {
+        copy(tensor(key,"BF16",shape),dst,false);
+    }
     void host_float(const std::string& key, float* values, int n);
     void expert(const std::string& prefix, int index, Byte* data);
     Wide wide(DeviceArena& a, const std::string& reader, const std::string& norm,

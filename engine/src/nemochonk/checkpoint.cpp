@@ -147,6 +147,13 @@ BF* Checkpoint::tensor_bf16(DeviceArena& a, const std::string& key, const std::v
     copy(e,out,true);
     return out;
 }
+void Checkpoint::read_rows(const std::string& key,int rows,int cols,int first,int count,BF* dst) {
+    auto e=tensor(key,"BF16",{rows,cols});
+    require(first>=0 && count>0 && first<=rows-count,"bad row range for "+key);
+    e.offset+=size_t(first)*cols*sizeof(BF);
+    e.size=size_t(count)*cols*sizeof(BF);
+    copy(e,dst,true);
+}
 void Checkpoint::host_float(const std::string& key, float* values, int n) {
     copy(tensor(key,"F32",{n}),values,false);
 }

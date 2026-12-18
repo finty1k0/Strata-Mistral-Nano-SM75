@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <random>
 #include <vector>
 
 using namespace strata::nano;
@@ -86,12 +87,64 @@ void check_length(int length) {
     std::printf("length=%d selected=%d max_abs=%.8g\n",length,SparseK,worst);
     require(worst<5.e-5,"sparse MQA value mismatch");
 }
+// Compare batched keys/values with per-position execution, including a
+// boundary crossing and the first fully sparse block. Nonzero future rows
+// must never contribute to an earlier result.
+void check_batch(int start,int n) {
+    constexpr int W=MQDim*2+IndexDim;
+    const int length=start+n;
+    Buffers a;
+    BF* cache=a.get<BF>(size_t(length)*W);
+    auto* rows=a.get<Scratch>(n);
+    AttentionWork w{};
+    w.probs=a.get<float>(SparseK*MQHeads*n);
+    w.scores=a.get<float>(length*n);
+    w.sorted_scores=a.get<float>(length*n);
+    w.indices=a.get<int>(length*n);
+    w.selected=a.get<int>(length*n);
+    w.offsets=a.get<int>(n+1);
+    w.temp_bytes=std::max(gpu::sort_bytes(length),gpu::segmented_bytes(length,n));
+    w.temp=a.get<Byte>(w.temp_bytes);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> uniform(-1.f,1.f);
+    std::vector<BF> values(length*W);
+    for(auto& x:values) x=bf(uniform(rng));
+    std::vector<Scratch> src(n);
+    for(auto& t:src) {
+        for(auto& z:t.qkv) z=uniform(rng);
+        for(auto& z:t.index_query) z=uniform(rng);
+        for(auto& z:t.index_weights) z=uniform(rng);
+        for(auto& z:t.index_key) z=uniform(rng);
+    }
+    NANO_CU(cudaMemcpy(rows,src.data(),n*sizeof(Scratch),cudaMemcpyHostToDevice));
+    constexpr size_t cols=MQHeads*MQDim;
+    std::vector<float> ref(n*cols),out(n*cols);
+    for(bool batched:{false,true}) {
+        NANO_CU(cudaMemcpy(cache,values.data(),values.size()*sizeof(BF),cudaMemcpyHostToDevice));
+        if(batched) gpu::attention(rows,w,cache,start,nullptr,n);
+        else for(int j=0;j<n;++j) gpu::attention(rows+j,w,cache,start+j,nullptr);
+        NANO_CU(cudaMemcpy2D(batched?out.data():ref.data(),cols*4,rows->mixer,
+                              sizeof(Scratch),cols*4,n,cudaMemcpyDeviceToHost));
+    }
+    float worst=0;
+    for(size_t i=0;i<ref.size();++i) {
+        float delta=std::abs(out[i]-ref[i]);
+        require(std::isfinite(delta),"nonfinite batched attention");
+        worst=std::max(worst,delta);
+    }
+    printf("batched MQA start=%d rows=%d max_abs=%.8g\n",start,n,worst);
+    require(worst<1e-6f,"batched causal MQA mismatch");
+}
 } // namespace
 
 int main(int argc, char** argv) {
     int count=0;
     if(cudaGetDeviceCount(&count)!=cudaSuccess || !count) return 77;
     try {
+        check_batch(0,128);
+        check_batch(2017,61);
+        check_batch(2048,256);
+        check_batch(6144,255);
         check_length(4096);
         check_length(131072);
         if(argc==2 && std::string(argv[1])=="--full") check_length(1048576);

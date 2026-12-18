@@ -4,7 +4,33 @@ Run **Mistral 5 Nano Preview** on NVIDIA Turing GPUs with the original MXFP4 che
 
 [Linux x86-64 release](https://github.com/finty1k0/Strata-Mistral-Nano-SM75/releases/tag/v0.1.0-sm75) · [Build from source](docs/NEMOCHONK.md) · [Original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Upstream README](https://github.com/Niko1221/Strata/blob/4f07a6b1821ddb9f367ed113d68341d7761b1ceb/README.md)
 
-## Measurements
+## Tensor Core update · source branch
+
+**1,782 prompt tokens/s and 49.92 decode tokens/s** on one 10,240-token retrieval request with 1,679 generated tokens. A separate Chinese retrieval run reached 1,761.34 prompt tokens/s. The median across six short decode runs was **56.32 tokens/s**. Three 384-token runs measured 48.77, 49.69 and 51.69 tokens/s.
+
+These client-side measurements use the four T10 system below, eight CPU threads, a 1M context allocation and a learned routing profile. Effective prefill divides input tokens by time to the first nonempty streamed delta, including reasoning. The long run took 5.746 s to that delta, 11.004 s to the first answer text and 39.34 s overall. Decode timing excludes the opening marker and first piece. This is single-request throughput without prefix reuse.
+
+Build [the current source](docs/NEMOCHONK.md) for this path. The linked **v0.1.0 binary predates these changes**. After building, set MODEL to the checkpoint directory and run from the checkout root.
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3
+export NANO_TENSOR_DECODE=1 GOMP_SPINCOUNT=0
+python terminal/serve/nemochonk.py --engine build/strata-nemochonk --model "$MODEL" \
+  --devices 4 --threads 8 --wide-prefill --hot-per-layer 192 --context 1048576 \
+  --vision-device 1 --profile ./nano.profile --serve --port 8095
+```
+
+Wide prefill uses FP16 Tensor Core projections with FP32 accumulation and INT8 MMA for grouped MXFP4 experts. GPU expert decode uses INT8 MMA with a DP4A fallback. Dense single-token projections, recurrent state, routing and CPU experts use other kernels. The measured configuration used **about 58.38 GiB** of combined VRAM, including KV space and temporary expert residency. Leave other GPU workloads off these cards. The earlier fixed-placement memory figures below do not describe this configuration.
+
+To benchmark your own profile, run these commands in a second terminal with MODEL set. Generated prompts differ by seed. A fresh profile can change performance substantially.
+
+```bash
+python engine/bench/nemochonk/bench_prefill.py --prepare --report
+python engine/bench/nemochonk/bench_prefill.py --report
+python engine/bench/nemochonk/bench_decode.py
+```
+
+## Earlier v0.1.0 measurements
 
 Tested on four Tesla T10 16 GiB cards, PCIe 3.0 x8 per GPU behind a switch with an x4 host uplink, no NVLink. The host used one Xeon E5-2666 v4, 128 GB RAM and ten inference threads. Software was Debian 13, NVIDIA driver 595.91.07 and CUDA 13.0. Other SM75 GPUs including GeForce RTX 20 cards have not been benchmarked here.
 
@@ -34,7 +60,7 @@ The vision-enabled run allocated 1,048,576 positions with 192 resident experts p
 
 A synthetic one-layer test verified the 2,048 selected positions at 4K, 128K and 1M on all four cards. The 1M figure is a capacity and kernel check. Full-model inference on a million-token prompt has not been measured.
 
-## Quick start with the Linux release
+## Quick start with the earlier Linux release
 
 Use Linux x86-64 with AVX2, FMA and F16C, a CUDA 13 compatible driver, the CUDA 13 runtime and cuBLAS, and libgomp. The binary targets SM75. Use the original four consolidated safetensors shards, index, params.json and tekken.json. Download the weights separately under the [model license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
 
@@ -67,7 +93,7 @@ curl -fsS http://127.0.0.1:8095/v1/chat/completions \
 
 For text only, omit `--vision-device 1`. For a local image, replace `--serve --port 8095` with `--image photo.jpg --prompt "Describe this image."`. The server binds to loopback without authentication. Use SSH forwarding for remote clients.
 
-## Implementation and limits
+## v0.1.0 implementation and limits
 
 - The 40 decoder blocks are split at 11, 20 and 29. Each GPU owns seven MoE layers and two sparse attention caches. Strata probes P2P and falls back to host staging.
 - The GPU decodes packed E2M1 values in registers and uses DP4A with INT8 activations. CPU experts use Strata MXFP4 × Q8_0 AVX2 kernels. The numerical path differs from the [official Mistral implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview).

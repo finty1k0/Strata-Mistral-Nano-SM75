@@ -17,7 +17,7 @@ class VisionEncoder {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
-    VisionEncoder(Checkpoint& checkpoint, int device);
+    VisionEncoder(Checkpoint& checkpoint, int device,bool stream_weights=false);
     ~VisionEncoder();
     int device() const;
     size_t bytes() const;
