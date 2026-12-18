@@ -2,7 +2,7 @@
 
 Run **Mistral 5 Nano Preview** on NVIDIA Turing GPUs with the original MXFP4 checkpoint. This community fork of [Strata](https://github.com/Niko1221/Strata/tree/4f07a6b1821ddb9f367ed113d68341d7761b1ceb) adds a dedicated Linux engine for text and image input. It uses PCIe peer copies between GPUs and computes cold experts on an AVX2 CPU.
 
-[Linux x86-64 release](https://github.com/finty1k0/Strata-Mistral-Nano-SM75/releases/tag/v0.1.0-sm75) · [Build from source](docs/NEMOCHONK.md) · [Original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Upstream README](https://github.com/Niko1221/Strata/blob/4f07a6b1821ddb9f367ed113d68341d7761b1ceb/README.md)
+[Linux x86-64 Tensor Core release](https://github.com/finty1k0/Strata-Mistral-Nano-SM75/releases/tag/v0.2.0-sm75) · [Build from source](docs/NEMOCHONK.md) · [Original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Upstream README](https://github.com/Niko1221/Strata/blob/4f07a6b1821ddb9f367ed113d68341d7761b1ceb/README.md)
 
 ## Tensor Core update · source branch
 
@@ -10,7 +10,7 @@ Run **Mistral 5 Nano Preview** on NVIDIA Turing GPUs with the original MXFP4 che
 
 These client-side measurements use the four T10 system below, eight CPU threads, a 1M context allocation and a learned routing profile. Effective prefill divides input tokens by time to the first nonempty streamed delta, including reasoning. The long run took 5.746 s to that delta, 11.004 s to the first answer text and 39.34 s overall. Decode timing excludes the opening marker and first piece. This is single-request throughput without prefix reuse.
 
-Build [the current source](docs/NEMOCHONK.md) for this path. The linked **v0.1.0 binary predates these changes**. After building, set MODEL to the checkpoint directory and run from the checkout root.
+Download [v0.2.0-sm75](https://github.com/finty1k0/Strata-Mistral-Nano-SM75/releases/tag/v0.2.0-sm75) and use the included `serve.sh`, or build [the current source](docs/NEMOCHONK.md). After building, set MODEL to the checkpoint directory and run from the checkout root.
 
 ```bash
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3
@@ -64,7 +64,7 @@ A synthetic one-layer test verified the 2,048 selected positions at 4K, 128K and
 
 Use Linux x86-64 with AVX2, FMA and F16C, a CUDA 13 compatible driver, the CUDA 13 runtime and cuBLAS, and libgomp. The binary targets SM75. Use the original four consolidated safetensors shards, index, params.json and tekken.json. Download the weights separately under the [model license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
 
-Download the archive and SHA256SUMS from the release into the same directory. The example uses four cards and one chat session.
+For this legacy example, download the archive and SHA256SUMS from [v0.1.0](https://github.com/finty1k0/Strata-Mistral-Nano-SM75/releases/tag/v0.1.0-sm75) into the same directory. The example uses four cards and one chat session.
 
 ```bash
 sha256sum -c SHA256SUMS
